@@ -1,0 +1,7 @@
+# Generated quizz output
+output/
+*.zip
+
+# Python
+__pycache__/
+*.pyc
