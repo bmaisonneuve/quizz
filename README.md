@@ -12,11 +12,20 @@ Two ways to build a Buzzers `playlist-bundle` quizz (a folder with
 
 ## html_to_quizz.py
 
+> **This script is meant to be run by Claude Code, not as a fully automated
+> one-shot tool.** It does the mechanical work (parsing, image download, random
+> answer placement, manifest assembly), but when a source question doesn't have
+> exactly 4 choices the script cannot invent answers — it leaves placeholders
+> and reports them, and **Claude must then decide, per question, whether to
+> fill the missing answers logically or remove the question.** See
+> [Handling incomplete questions](#handling-incomplete-questions).
+
 Converts a Culture Quizz page (URL or saved `.html`) into a quizz folder.
 QCM mode, 4 choices per question, the correct answer placed in a **random**
-`g`/`y`/`b`/`r` slot. Questions that don't have exactly 4 choices are skipped.
-Question images are downloaded into `media/image/`; explanation text goes into
-`adminHints.extraNotes`.
+`g`/`y`/`b`/`r` slot. Question images are downloaded into `media/image/`;
+explanation text goes into `adminHints.extraNotes`. Questions with 2 or 3
+choices are **kept** with `TODO` placeholders for Claude to resolve (questions
+with fewer than 2 choices are dropped as malformed).
 
 ### Usage
 
@@ -59,7 +68,39 @@ output/buzzers-playlist-<slug>.zip # only with --zip
 The default `output/` folder is git-ignored (see `.gitignore`).
 
 The script prints a summary, e.g.
-`OK: 15 questions, 10 images, 1 ignored (not 4 choices) -> <out>/manifest.json`.
+`OK: 15 questions, 14 images -> <out>/manifest.json`, followed by an
+incomplete-questions report if any (see below).
+
+---
+
+## Handling incomplete questions
+
+Buzzers QCM requires **exactly 4 choices** (slots `g`/`y`/`b`/`r`). Some Culture
+Quizz questions are True/False (2 choices) or have 3 choices. The script does
+**not** guess answers for these. Instead it:
+
+1. Keeps the question, places its real choices in random slots, and fills each
+   missing slot with the text `"TODO: à compléter"`.
+2. Prints a report listing every incomplete question — its prompt, how many
+   choices are missing, and the 4 slots (the correct one marked `*`, the gaps
+   marked `<- TODO`).
+3. **Skips `--zip`** while any `TODO` remains, so an incomplete quizz is never
+   packaged.
+
+**Claude then decides, question by question**, between two options:
+
+- **Fill** — replace each `"TODO: à compléter"` in `manifest.json` with a
+  plausible *wrong* answer that fits the question (e.g. for a True/False, add
+  nuanced variants; for a road-sign question, add another real sign meaning).
+  Keep the real answers and `correctChoiceId` untouched.
+- **Remove** — if no sensible 4-choice version exists, delete the whole question
+  object from `questions[]` **and** its id from `playlist.items` (the two must
+  stay in sync).
+
+Pick per question based on whether good distractors exist — fill when they do,
+remove when the question only makes sense as True/False. After resolving every
+`TODO`, validate (see the checklist below) and only then produce the `.zip`
+(re-run with `--zip`, or zip the folder's contents manually).
 
 ---
 
@@ -68,13 +109,17 @@ The script prints a summary, e.g.
 - **Always prefer `html_to_quizz.py`** when the source is a `culturequizz.com`
   page — don't hand-write the manifest. Pass the URL directly as `input`; no
   need to download the HTML first.
+- **Run the script, then read its incomplete-questions report.** If it lists any
+  `TODO` questions, resolve every one (fill or remove — see
+  [Handling incomplete questions](#handling-incomplete-questions)) before
+  considering the quizz done. Don't leave `"TODO: à compléter"` in a manifest.
 - The script **only** understands Culture Quizz markup. If it exits with
   `No questions parsed`, the page uses a different structure → fall back to
   manual generation per [`GENERATE_QUIZZ.md`](GENERATE_QUIZZ.md).
 - Correct-answer slots are **randomized** (non-deterministic): re-running on the
   same quizz reshuffles positions. There is no seed option.
-- After generating, sanity-check the result: `playlist.items` must match
-  `questions[].id` in order, each question has 4 `g/y/b/r` choices, and every
-  local `media.src` resolves to a file on disk. The script enforces these, but
-  verify if you edit the manifest afterwards.
+- After generating **and after resolving TODOs**, sanity-check the result:
+  no `"TODO: à compléter"` remains, `playlist.items` matches `questions[].id`
+  in order, each question has 4 `g/y/b/r` choices, and every local `media.src`
+  resolves to a file on disk.
 - No third-party dependencies — standard-library Python 3 only.

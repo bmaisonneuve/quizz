@@ -7,8 +7,10 @@ Usage:
 The input is the quizz URL (fetched over HTTP) or a local .html file. Produces
 <folder>/manifest.json (+ <folder>/media/image/*) following the format
 documented in GENERATE_QUIZZ.md. QCM mode, 4 choices; the correct answer is
-placed in a RANDOM g/y/b/r slot per question. Questions that don't have exactly
-4 choices are ignored.
+placed in a RANDOM g/y/b/r slot per question. Questions with 2 or 3 choices are
+kept, with their missing slots filled by a "TODO: à compléter" placeholder and
+reported on stdout so Claude Code can complete them logically. Questions with
+fewer than 2 choices (malformed) are dropped.
 
 Only handles the Culture Quizz markup (culturequizz__slide--question blocks).
 If a page ever uses a different structure, fall back to manual generation.
@@ -70,11 +72,14 @@ def difficulty_from_title(title):
     return "MEDIUM"
 
 
+# Placeholder text emitted for a missing choice slot — Claude Code fills these in.
+TODO_CHOICE = "TODO: à compléter"
+
+
 def parse(html_text):
     title = clean(TITLE_RE.search(html_text).group(1)) if TITLE_RE.search(html_text) else "Quizz"
     difficulty = difficulty_from_title(title)
     questions = []
-    skipped = 0
     for m in QUESTION_RE.finditer(html_text):
         body, attrs = m.group("body"), m.group("attrs")
         ans = ANSWERS_RE.search(attrs)
@@ -84,8 +89,8 @@ def parse(html_text):
         correct_value = ans.group(1)
         prompt = clean(qt.group(1))
         choices = [(c.group("value"), clean(c.group("label"))) for c in CHOICE_RE.finditer(body)]
-        if len(choices) != 4:
-            skipped += 1  # ignore anything that isn't a clean 4-choice QCM
+        if len(choices) < 2 or len(choices) > 4:
+            # malformed (0/1 choices, or somehow >4): can't represent, drop it
             continue
         # question image: the qimage <img> shown alongside the choices
         img_match = QIMAGE_RE.search(body)
@@ -105,8 +110,9 @@ def parse(html_text):
             "correct_value": correct_value,
             "img_src": img_src,
             "notes": notes,
+            "missing": 4 - len(choices),  # how many choice slots need filling
         })
-    return title, difficulty, questions, skipped
+    return title, difficulty, questions
 
 
 def fetch(url):
@@ -152,7 +158,7 @@ def zip_contents(src_dir, zip_path):
 
 
 def build(html_text, out_dir, max_q, fetch_images, name=None, make_zip=False):
-    title, difficulty, questions, skipped = parse(html_text)
+    title, difficulty, questions = parse(html_text)
     if name:
         title = name
     if not questions:
@@ -163,21 +169,26 @@ def build(html_text, out_dir, max_q, fetch_images, name=None, make_zip=False):
     img_dir = os.path.join(out_dir, "media", "image")
     os.makedirs(img_dir, exist_ok=True)
 
-    q_objs, item_ids = [], []
+    q_objs, item_ids, incomplete = [], [], []
     for i, q in enumerate(questions, 1):
         qid = str(uuid.uuid4())
         item_ids.append(qid)
-        # find which original choice is correct, then drop it into a RANDOM slot
+        # find which original choice is correct
         correct_idx = next(
             (j for j, (val, _) in enumerate(q["choices"]) if val == q["correct_value"]),
             None,
         )
         if correct_idx is None:
             sys.exit(f"Q{i}: correct answer {q['correct_value']} not among choices.")
+        # texts to place: the real choices, plus a TODO placeholder per missing slot
+        texts = [txt for _, txt in q["choices"]] + [TODO_CHOICE] * q["missing"]
         order = list(range(4))
-        random.shuffle(order)  # order[slot] = original choice index in that slot
-        choices = [{"id": SLOT_IDS[s], "text": q["choices"][order[s]][1]} for s in range(4)]
+        random.shuffle(order)  # order[slot] = index into `texts` for that slot
+        choices = [{"id": SLOT_IDS[s], "text": texts[order[s]]} for s in range(4)]
         correct_slot = SLOT_IDS[order.index(correct_idx)]
+        if q["missing"]:
+            incomplete.append((i, q["prompt"], q["missing"], correct_slot,
+                               [c["text"] for c in choices]))
         content = {
             "prompt": q["prompt"],
             "sequence": "MEDIA_FIRST" if q["img_src"] else "SIMULTANEOUS",
@@ -213,15 +224,39 @@ def build(html_text, out_dir, max_q, fetch_images, name=None, make_zip=False):
         },
         "questions": q_objs,
     }
-    with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
+    manifest_path = os.path.join(out_dir, "manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
     n_img = sum(1 for q in q_objs if "media" in q["content"])
-    skip_msg = f", {skipped} ignored (not 4 choices)" if skipped else ""
-    print(f"OK: {len(q_objs)} questions, {n_img} images{skip_msg} -> {out_dir}/manifest.json")
+    print(f"OK: {len(q_objs)} questions, {n_img} images -> {manifest_path}")
+    report_incomplete(incomplete, manifest_path)
+
     if make_zip:
-        zip_path = out_dir + ".zip"
-        zip_contents(out_dir, zip_path)
-        print(f"Zipped contents -> {zip_path}")
+        if incomplete:
+            print("\n  (Skipping --zip: complete the TODO choices first, then zip.)")
+        else:
+            zip_path = out_dir + ".zip"
+            zip_contents(out_dir, zip_path)
+            print(f"Zipped contents -> {zip_path}")
+
+
+def report_incomplete(incomplete, manifest_path):
+    """Print the questions that came in with fewer than 4 choices, so Claude Code
+    can replace the "{TODO_CHOICE}" placeholders with logical wrong answers."""
+    if not incomplete:
+        return
+    print(f"\n⚠ {len(incomplete)} question(s) have missing choices "
+          f"(placeholder \"{TODO_CHOICE}\") — fill them in:")
+    for i, prompt, missing, correct_slot, slots in incomplete:
+        print(f"  Q{i}: {prompt}")
+        print(f"      {missing} choice(s) to add | correct = slot '{correct_slot}'")
+        for sid, txt in zip(SLOT_IDS, slots):
+            mark = " <- TODO" if txt == TODO_CHOICE else ""
+            star = " *" if sid == correct_slot else "  "
+            print(f"        [{sid}]{star} {txt}{mark}")
+    print(f"\n  Edit {manifest_path}, replace each \"{TODO_CHOICE}\" with a "
+          "plausible wrong answer that fits the question. Do NOT change "
+          "correctChoiceId or the real answers.")
 
 
 def main():
@@ -232,7 +267,8 @@ def main():
     ap.add_argument("--max", type=int, default=0, help="keep only first N questions (0 = all)")
     ap.add_argument("--no-images", action="store_true", help="don't download images")
     ap.add_argument("--zip", action="store_true",
-                    help="also produce <out>.zip containing the folder's contents")
+                    help="also produce <out>.zip containing the folder's contents "
+                         "(skipped if any question still has TODO choices)")
     args = ap.parse_args()
     html_text, label = read_input(args.input)
     out = os.path.normpath(
